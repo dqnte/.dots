@@ -11,6 +11,7 @@ alias x="xargs "
 alias tree="sh ~/.dots/scripts/tree.sh"
 alias tt="theme toggle"
 alias clock="bash ~/.dots/scripts/clock.sh"
+alias dash="python3 ~/.dots/scripts/dash.py"
 
 alias ls="sh ~/.dots/scripts/fancy_ls.sh"
 alias g="git"
