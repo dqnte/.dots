@@ -42,6 +42,7 @@ LOW = 10  # percent left at which a limit turns red
 TWINKLE = "|/-\\"  # frames of the running agents' spinner
 SPIN = 0.2  # seconds per spinner frame
 IDLE = "·"  # mark of an idle agent
+FIRST_WAIT = 2  # most seconds the first frame waits on the first polls
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -221,6 +222,7 @@ class Procs:
     # polled off the draw loop
     def __init__(self):
         self.rows = []
+        self.ready = threading.Event()
         threading.Thread(target=self.poll, daemon=True).start()
 
     def poll(self):
@@ -241,6 +243,7 @@ class Procs:
                 self.rows = rows
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
+            self.ready.set()
             time.sleep(PROC_POLL)
 
     def top(self, key, n):
@@ -252,6 +255,7 @@ class Battery:
     # a machine with no battery. polled off the draw loop
     def __init__(self):
         self.value = None
+        self.ready = threading.Event()
         threading.Thread(target=self.poll, daemon=True).start()
 
     def poll(self):
@@ -264,6 +268,7 @@ class Battery:
                 self.value = parse_battery(out)
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
+            self.ready.set()
             time.sleep(BATT_POLL)
 
 
@@ -288,6 +293,7 @@ class Agents:
     def __init__(self):
         self.rows = []
         self.claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+        self.ready = threading.Event()
         threading.Thread(target=self.poll, daemon=True).start()
 
     def poll(self):
@@ -301,6 +307,7 @@ class Agents:
                 self.rows = agent_rows(json.loads(out))
             except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
                 pass
+            self.ready.set()
             time.sleep(AGENT_POLL)
 
 
@@ -509,8 +516,18 @@ def main():
     busy, idle = cpu_ticks()
 
     out.write("\033[?1049h\033[?25l")
+    out.flush()
     tty.setcbreak(fd)
     try:
+        # the first frame waits for the first processes, battery and agents,
+        # so the sections open where they stay instead of filling in and
+        # pushing each other down. a poll that hangs only delays it so long
+        deadline = time.monotonic() + FIRST_WAIT
+        for poller in (procs, battery, agents):
+            poller.ready.wait(max(0, deadline - time.monotonic()))
+            if state["quit"]:
+                return
+
         # paced on the monotonic clock, which no clock or zone change can move
         tick = time.monotonic()
         while not state["quit"]:
