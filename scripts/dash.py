@@ -5,14 +5,16 @@
 #   cpu and memory, each a sparkline graph sampled once a second, with the
 #   processes using the most of it listed below when there is room
 #   claude plan limits, from scripts/claude_usage.sh (the status line hook)
-#   claude agents, from `claude agents --json`
+#   claude agents, from `claude agents --json`, each with its context used
+#   and lines changed from the session's last status, saved by the same hook
 #
 # the clock in the top line is the only wall-clock time, in the machine's own
 # zone. every other time on screen is a span ("in 2h 14m", "3m ago") worked
 # out from unix epoch differences, so TZ and DST never move them
 #
 # labels are dim, values use the theme's foreground, and colour marks state
-# only: yellow for an agent waiting on you, red for a limit nearly spent
+# only: yellow for an agent waiting on you, red for a limit or an agent's
+# context nearly spent
 # q, esc or ctrl-c quits
 
 import ctypes
@@ -29,12 +31,17 @@ import time
 import tty
 
 USAGE_FILE = os.path.expanduser("~/.cache/dots/claude-usage.json")
+SESSIONS = os.path.expanduser("~/.cache/dots/sessions")  # <session id>.json
+CTX_HIGH = 90  # percent of context used at which an agent's turns red
 AGENT_POLL = 5  # seconds between `claude agents` runs
 PROC_POLL = 2  # seconds between `ps` runs
 BATT_POLL = 30  # seconds between `pmset` runs
 BATT_LOW = 20  # percent at which a discharging battery turns red
 TOP = 5  # most processes listed per section
 LOW = 10  # percent left at which a limit turns red
+TWINKLE = "|/-\\"  # frames of the running agents' spinner
+SPIN = 0.2  # seconds per spinner frame
+IDLE = "·"  # mark of an idle agent
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -44,6 +51,7 @@ YELLOW = "\033[33m"
 
 SPARK = "▁▂▃▄▅▆▇█"
 GUTTER = 6  # label column width
+NAME_MIN = 16  # narrowest an agent's name gets before its other columns go
 
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 libc.mach_host_self.restype = ctypes.c_uint
@@ -151,9 +159,37 @@ def read_limits():
     return rows, age
 
 
+def number(value):
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else value
+
+
+def session_info(session_id):
+    # the agent's own columns from its last status, blank until it has replied
+    # once with the hook in place: (context text, nearly full), lines changed
+    try:
+        with open(os.path.join(SESSIONS, f"{os.path.basename(session_id)}.json")) as f:
+            status = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(status, dict):
+        return {}
+    info = {}
+    window = status.get("context_window")
+    used = number(window.get("used_percentage")) if isinstance(window, dict) else None
+    if used is not None:
+        info["ctx"] = (f"ctx {round(used)}%", used >= CTX_HIGH)
+    cost = status.get("cost")
+    if isinstance(cost, dict):
+        added = number(cost.get("total_lines_added")) or 0
+        removed = number(cost.get("total_lines_removed")) or 0
+        if added or removed:
+            info["diff"] = f"+{int(added)} -{int(removed)}"
+    return info
+
+
 def agent_rows(agents):
-    # (rank, name, project, started) with whoever needs input first, then
-    # running, then idle, newest first within each
+    # (rank, name, project, started, info) with whoever needs input first,
+    # then running, then idle, newest first within each
     rows = []
     for agent in agents:
         if agent.get("state") == "blocked":
@@ -165,9 +201,10 @@ def agent_rows(agents):
         name = str(agent.get("name") or agent.get("sessionId") or "?")
         project = os.path.basename(str(agent.get("cwd") or "").rstrip("/"))
         started = epoch_seconds(agent.get("startedAt"))
-        rows.append((rank, -(started or 0), name, project, started))
+        info = session_info(str(agent.get("sessionId") or ""))
+        rows.append((rank, -(started or 0), name, project, started, info))
     rows.sort(key=lambda r: (r[0], r[1]))
-    return [(r[0], r[2], r[3], r[4]) for r in rows]
+    return [(r[0], r[2], r[3], r[4], r[5]) for r in rows]
 
 
 def bytes_label(n):
@@ -332,6 +369,11 @@ def top_line(battery, width):
     return left + " " * gap + right
 
 
+def agent_text(info, key):
+    value = info.get(key, "")
+    return value[0] if isinstance(value, tuple) else value
+
+
 def heading(text, note=""):
     return f"{BOLD}{text}{RESET}" + (f"  {DIM}{note}{RESET}" if note else "")
 
@@ -397,13 +439,38 @@ def layout(cpu, mem, procs, battery, n, limits, limits_age, agents, cols, rows, 
         lines.append(f"{DIM}none running{RESET}")
     room = max(0, rows - len(lines) - 2)
     shown = agents if len(agents) <= room else agents[: max(0, room - 1)]
-    state_width, age_width = 13, 7
+    # running agents spin, idle ones get a dot; only "needs input" stays words
+    state_width = 13 if any(a[0] == 0 for a in shown) else 2
+    age_width = 7
     project_width = min(16, max((len(a[2]) for a in shown), default=0))
-    name_width = max(8, width - state_width - project_width - age_width - 4)
-    for rank, name, project, started in shown:
-        state = ("needs input", "running", "idle")[rank]
+    # the session's columns, each as wide as its widest value. while the name
+    # would get narrower than NAME_MIN they go, lines changed first
+    columns = []
+    for key in ("ctx", "diff"):
+        texts = [agent_text(a[4], key) for a in shown]
+        if any(texts):
+            columns.append((key, max(len(t) for t in texts)))
+    while True:
+        extra = sum(w + 2 for _, w in columns)
+        name_width = width - state_width - project_width - age_width - 4 - extra
+        if name_width >= NAME_MIN or not columns:
+            break
+        columns.pop()
+    name_width = max(8, name_width)
+    for rank, name, project, started, info in shown:
+        if rank == 0:
+            state = "needs input"
+        elif rank == 1:
+            state = TWINKLE[int(time.monotonic() / SPIN) % len(TWINKLE)]
+        else:
+            state = IDLE
         age = "" if started is None else span(now - started)
-        rest = f"{fit(name, name_width):<{name_width}}  {DIM}{fit(project, project_width):<{project_width}}  {age:>{age_width}}{RESET}"
+        cells = ""
+        for key, column_width in columns:
+            text = f"{agent_text(info, key):>{column_width}}"
+            hot = key == "ctx" and info.get("ctx", ("", False))[1]
+            cells += f"  {RESET}{RED}{text}{RESET}{DIM}" if hot else f"  {text}"
+        rest = f"{fit(name, name_width):<{name_width}}  {DIM}{fit(project, project_width):<{project_width}}{cells}  {age:>{age_width}}{RESET}"
         if rank == 0:
             lines.append(f"{YELLOW}{state:<{state_width}}{RESET}{BOLD}{rest}")
         elif rank == 1:
@@ -471,7 +538,11 @@ def main():
             out.write(frame)
             out.flush()
 
-            ready, _, _ = select.select([fd, wake_r], [], [], max(0, tick - time.monotonic()))
+            # redraw between samples only to step a running agent's spinner
+            wake = tick
+            if any(a[0] == 1 for a in agents.rows):
+                wake = min(wake, (int(time.monotonic() / SPIN) + 1) * SPIN)
+            ready, _, _ = select.select([fd, wake_r], [], [], max(0, wake - time.monotonic()))
             if wake_r in ready:
                 os.read(wake_r, 64)
             if fd in ready and os.read(fd, 1) in (b"q", b"Q", b"\x1b"):
