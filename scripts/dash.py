@@ -3,7 +3,9 @@
 # dash: a quiet terminal dashboard
 #   the time and date, with the battery's charge on the right
 #   cpu and memory, each a sparkline graph sampled once a second, with the
-#   processes using the most of it listed below when there is room
+#   processes using the most of it listed below when there is room. the
+#   samples are saved on quit and loaded on open, with a blank stretch for
+#   the seconds the dash was closed
 #   claude plan limits, from scripts/claude_usage.sh (the status line hook)
 #   claude agents, from `claude agents --json`, each with its context used
 #   and lines changed from the session's last status, saved by the same hook
@@ -31,6 +33,9 @@ import time
 import tty
 
 USAGE_FILE = os.path.expanduser("~/.cache/dots/claude-usage.json")
+HISTORY_FILE = os.path.expanduser("~/.cache/dots/dash-history.json")
+KEEP = 1000  # most samples kept, one a second
+SAVE_EVERY = 30  # seconds between saves of the samples, besides on quit
 SESSIONS = os.path.expanduser("~/.cache/dots/sessions")  # <session id>.json
 CTX_HIGH = 90  # percent of context used at which an agent's turns red
 AGENT_POLL = 5  # seconds between `claude agents` runs
@@ -95,6 +100,39 @@ def memory_percent(total):
         + pages.get("Pages occupied by compressor", 0)
     )
     return max(0.0, min(100.0, used * page * 100 / total))
+
+
+def load_history():
+    # the saved cpu and memory samples, then one blank per second the dash was
+    # closed, so the graphs pick up where they left off. nothing if the gap
+    # is past what is kept, or the clock went back
+    try:
+        with open(HISTORY_FILE) as f:
+            saved = json.load(f)
+        gap = round(time.time() - float(saved["saved_at"]))
+        cpu, mem = list(saved["cpu"]), list(saved["mem"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return [], []
+    if gap < 0 or gap >= KEEP:
+        return [], []
+    valid = lambda x: x is None or (not isinstance(x, bool) and isinstance(x, (int, float)))
+    if not all(map(valid, cpu)) or not all(map(valid, mem)):
+        return [], []
+    # the first sample on open fills the newest second of the gap
+    blank = [None] * max(0, gap - 1)
+    return (cpu + blank)[-KEEP:], (mem + blank)[-KEEP:]
+
+
+def save_history(cpu, mem):
+    tidy = lambda xs: [None if x is None else round(x, 1) for x in xs[-KEEP:]]
+    try:
+        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+        tmp = f"{HISTORY_FILE}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"saved_at": time.time(), "cpu": tidy(cpu), "mem": tidy(mem)}, f)
+        os.replace(tmp, HISTORY_FILE)
+    except OSError:
+        pass
 
 
 # --- time spans, never wall-clock times -------------------------------------
@@ -511,8 +549,8 @@ def main():
     agents = Agents()
     procs = Procs()
     battery = Battery()
-    cpu, mem = [], []
-    keep = 1000
+    cpu, mem = load_history()
+    last_save = time.monotonic()
     busy, idle = cpu_ticks()
 
     out.write("\033[?1049h\033[?25l")
@@ -539,7 +577,10 @@ def main():
                 cpu.append((b - busy) * 100 / ticks if ticks > 0 else None)
                 busy, idle = b, i
                 mem.append(memory_percent(total))
-                del cpu[:-keep], mem[:-keep]
+                del cpu[:-KEEP], mem[:-KEEP]
+                if now - last_save >= SAVE_EVERY:
+                    save_history(cpu, mem)
+                    last_save = now
 
             cols, rows = shutil.get_terminal_size()
             limits, age = read_limits()
@@ -565,6 +606,7 @@ def main():
             if fd in ready and os.read(fd, 1) in (b"q", b"Q", b"\x1b"):
                 break
     finally:
+        save_history(cpu, mem)
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         out.write("\033[0m\033[?25h\033[?1049l")
         out.flush()
