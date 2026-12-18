@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 
 # dash: a quiet terminal dashboard
-#   cpu and memory as one-line sparklines, one sample a second
+#   the time and date, with the battery's charge on the right
+#   cpu and memory, each a sparkline graph sampled once a second, with the
+#   processes using the most of it listed below when there is room
 #   claude plan limits, from scripts/claude_usage.sh (the status line hook)
 #   claude agents, from `claude agents --json`
 #
-# timezone agnostic: no wall-clock time is ever read or shown. every time on
-# screen is a span ("in 2h 14m", "3m ago") worked out from unix epoch
-# differences, so TZ, DST and the machine's clock zone never matter
+# the clock in the top line is the only wall-clock time, in the machine's own
+# zone. every other time on screen is a span ("in 2h 14m", "3m ago") worked
+# out from unix epoch differences, so TZ and DST never move them
 #
 # labels are dim, values use the theme's foreground, and colour marks state
 # only: yellow for an agent waiting on you, red for a limit nearly spent
@@ -28,6 +30,10 @@ import tty
 
 USAGE_FILE = os.path.expanduser("~/.cache/dots/claude-usage.json")
 AGENT_POLL = 5  # seconds between `claude agents` runs
+PROC_POLL = 2  # seconds between `ps` runs
+BATT_POLL = 30  # seconds between `pmset` runs
+BATT_LOW = 20  # percent at which a discharging battery turns red
+TOP = 5  # most processes listed per section
 LOW = 10  # percent left at which a limit turns red
 
 RESET = "\033[0m"
@@ -164,6 +170,82 @@ def agent_rows(agents):
     return [(r[0], r[2], r[3], r[4]) for r in rows]
 
 
+def bytes_label(n):
+    # 4 columns at most: 812K, 340M, 1.2G, 12G
+    for unit in "BKMGT":
+        if n < 1000:
+            break
+        n /= 1024
+    return f"{n:.1f}{unit}" if n < 10 and unit in "GT" else f"{n:.0f}{unit}"
+
+
+class Procs:
+    # (name, cpu percent of one core, resident bytes) for every process,
+    # polled off the draw loop
+    def __init__(self):
+        self.rows = []
+        threading.Thread(target=self.poll, daemon=True).start()
+
+    def poll(self):
+        while True:
+            try:
+                ps = subprocess.Popen(
+                    ["ps", "-Axo", "pid=,pcpu=,rss=,comm="],
+                    stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                )
+                out, _ = ps.communicate(timeout=10)
+                rows = []
+                for line in out.splitlines():
+                    parts = line.split(None, 3)
+                    if len(parts) < 4 or int(parts[0]) == ps.pid:
+                        continue
+                    name = os.path.basename(parts[3].rstrip("/")) or parts[3]
+                    rows.append((name, float(parts[1]), int(parts[2]) * 1024))
+                self.rows = rows
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            time.sleep(PROC_POLL)
+
+    def top(self, key, n):
+        return sorted(self.rows, key=key, reverse=True)[:n]
+
+
+class Battery:
+    # (percent, state, minutes left or None) from `pmset -g batt`, or None on
+    # a machine with no battery. polled off the draw loop
+    def __init__(self):
+        self.value = None
+        threading.Thread(target=self.poll, daemon=True).start()
+
+    def poll(self):
+        while True:
+            try:
+                out = subprocess.run(
+                    ["pmset", "-g", "batt"], capture_output=True, text=True,
+                    timeout=10, stdin=subprocess.DEVNULL,
+                ).stdout
+                self.value = parse_battery(out)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            time.sleep(BATT_POLL)
+
+
+def parse_battery(out):
+    # " -InternalBattery-0 (id=...)\t29%; discharging; 1:37 remaining present: true"
+    for line in out.splitlines():
+        if "%" not in line or "InternalBattery" not in line:
+            continue
+        fields = [f.strip() for f in line.split("\t", 1)[-1].split(";")]
+        percent = int(fields[0].rstrip("%"))
+        state = fields[1] if len(fields) > 1 else ""
+        left = None
+        if len(fields) > 2 and ":" in fields[2].split()[0]:
+            hours, minutes = fields[2].split()[0].split(":")
+            left = int(hours) * 60 + int(minutes)
+        return percent, state, left
+    return None
+
+
 class Agents:
     # polled off the draw loop, the cli takes a moment to start
     def __init__(self):
@@ -228,32 +310,73 @@ def meter(left, width):
     return "━" * filled + DIM + "─" * (width - filled) + RESET
 
 
+def top_line(battery, width):
+    # the time and date on the left, the battery on the right
+    clock = time.strftime("%H:%M")
+    date = time.strftime("%a %b %-d")
+    left = f"{BOLD}{clock}{RESET}  {DIM}{date}{RESET}"
+    plain = len(clock) + 2 + len(date)
+    if battery is None:
+        return left
+    percent, state, minutes = battery
+    pct = f"{percent}%"
+    if state == "discharging":
+        note = "" if not minutes else f"{span(minutes * 60)} left"
+        if percent <= BATT_LOW:
+            pct = f"{RED}{pct}{RESET}"
+    else:
+        note = state  # charging, charged, AC attached, finishing charge
+    right = f"{DIM}batt{RESET} {pct}" + (f"  {DIM}{note}{RESET}" if note else "")
+    right_plain = 5 + len(f"{percent}%") + (2 + len(note) if note else 0)
+    gap = max(2, width - plain - right_plain)
+    return left + " " * gap + right
+
+
 def heading(text, note=""):
     return f"{BOLD}{text}{RESET}" + (f"  {DIM}{note}{RESET}" if note else "")
 
 
-def render(cpu, mem, limits, limits_age, agents, cols, rows, now):
-    width = max(30, cols - 2)
-    lines = [""]
+def system_section(title, samples, value, procs, width, height):
+    # heading with the span the graph covers, the graph with the latest value
+    # in the label column, then the top processes as (value, name)
+    graph_width = max(4, width - GUTTER)
+    lines = [heading(title, f"last {span(graph_width)}")]
+    drawn = graph(samples, graph_width, height)
+    lines.append(f"{value:<{GUTTER}}{drawn[0]}")
+    lines += [" " * GUTTER + line for line in drawn[1:]]
+    for amount, name in procs:
+        lines.append(f"{amount:<{GUTTER}}{DIM}{fit(name, graph_width)}{RESET}")
+    return lines
 
-    # system
-    # taller graphs when the window has room for them
+
+def render(cpu, mem, procs, battery, limits, limits_age, agents, cols, rows, now):
+    # the process lists only take rows nothing else needs: try the most that
+    # fit while every agent still shows, else draw without them
+    for n in range(TOP, -1, -1):
+        lines, fits = layout(cpu, mem, procs, battery, n, limits, limits_age, agents, cols, rows, now)
+        if fits:
+            break
+    lines = lines[: rows - 1]
+    lines += [""] * (rows - 1 - len(lines))
+    lines.append(f"{DIM}q quit{RESET}")
+    return lines
+
+
+def layout(cpu, mem, procs, battery, n, limits, limits_age, agents, cols, rows, now):
+    width = max(30, cols - 2)
+    lines = ["", top_line(battery, width), ""]
+
+    # cpu and memory, taller graphs when the window has room for them
     height = 3 if rows >= 24 else 2 if rows >= 14 else 1
-    graph_width = max(4, width - GUTTER - 6)
-    pad = " " * (GUTTER + 6)
-    for n, (label, samples) in enumerate((("cpu", cpu), ("mem", mem))):
-        if n and height > 1:
-            lines.append("")
+    top_cpu = [(f"{round(p[1])}%", p[0]) for p in procs.top(lambda p: p[1], n)] if n else []
+    top_mem = [(bytes_label(p[2]), p[0]) for p in procs.top(lambda p: p[2], n)] if n else []
+    for title, samples, top in (("cpu", cpu, top_cpu), ("mem", mem, top_mem)):
         last = samples[-1] if samples else None
-        value = "  -- " if last is None else f"{round(last):3d}% "
-        drawn = graph(samples, graph_width, height)
-        lines.append(f"{DIM}{label:<{GUTTER}}{RESET}{value} {drawn[0]}")
-        lines += [pad + line for line in drawn[1:]]
-    scale = f"last {span(graph_width)}"
-    lines.append(f"{pad}{DIM}{scale:>{graph_width}}{RESET}")
+        value = "--" if last is None else f"{round(last)}%"
+        lines += system_section(title, samples, value, top, width, height)
+        lines.append("")
 
     # limits
-    lines.append("")
     note = "" if limits_age is None else f"updated {span(limits_age)} ago"
     lines.append(heading("limits", note))
     if limits:
@@ -290,10 +413,8 @@ def render(cpu, mem, limits, limits_age, agents, cols, rows, now):
     if len(shown) < len(agents):
         lines.append(f"{DIM}+{len(agents) - len(shown)} more{RESET}")
 
-    lines = lines[: rows - 1]
-    lines += [""] * (rows - 1 - len(lines))
-    lines.append(f"{DIM}q quit{RESET}")
-    return lines
+    fits = len(shown) == len(agents) and len(lines) <= rows - 1
+    return lines, fits
 
 
 # --- loop -------------------------------------------------------------------
@@ -314,6 +435,8 @@ def main():
 
     total = memory_total()
     agents = Agents()
+    procs = Procs()
+    battery = Battery()
     cpu, mem = [], []
     keep = 1000
     busy, idle = cpu_ticks()
@@ -336,7 +459,7 @@ def main():
 
             cols, rows = shutil.get_terminal_size()
             limits, age = read_limits()
-            lines = render(cpu, mem, limits, age, agents.rows, cols, rows, time.time())
+            lines = render(cpu, mem, procs, battery.value, limits, age, agents.rows, cols, rows, time.time())
             # one synchronized frame (mode 2026), overwritten in place
             frame = "\033[?2026h"
             if state["dirty"]:
